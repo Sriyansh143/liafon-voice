@@ -6,6 +6,10 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import compression from 'compression';
+import morgan from 'morgan';
 
 dotenv.config();
 
@@ -14,10 +18,73 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3003;
+const NODE_ENV = process.env.NODE_ENV || 'production';
+
+// ============================================
+// SECURITY MIDDLEWARE
+// ============================================
+
+// Security headers
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      mediaSrc: ["'self'", "blob:"],
+      connectSrc: ["'self'"]
+    }
+  },
+  hsts: { maxAge: 31536000, includeSubDomains: true }
+}));
+
+// CORS with whitelist
+const allowedOrigins = process.env.CORS_WHITELIST 
+  ? process.env.CORS_WHITELIST.split(',') 
+  : ['http://localhost:3000', 'http://localhost:5173'];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.indexOf(origin) !== -1 || origin.includes('localhost')) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  credentials: true,
+  methods: ['GET', 'POST', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  maxAge: 86400
+}));
+
+// Rate limiting - Voice processing is expensive
+const limiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30, // Lower limit for voice processing
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: 'Too many voice requests' }
+});
+
+app.use('/api/', limiter);
+
+// Compression
+app.use(compression({
+  level: 6,
+  threshold: 1024,
+  memLevel: 6
+}));
+
+// Logging
+if (NODE_ENV === 'development') {
+  app.use(morgan('dev'));
+} else {
+  app.use(morgan('combined', {
+    skip: (req, res) => res.statusCode < 400
+  }));
+}
 
 // Middleware
-app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '256kb' }));
+app.use(express.urlencoded({ extended: true, limit: '256kb' }));
 
 // Configure multer for file uploads
 const storage = multer.diskStorage({
@@ -144,7 +211,25 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(PORT, () => {
+// Graceful shutdown
+let server;
+
+const gracefulShutdown = (signal) => {
+  console.log(`Received ${signal}. Starting graceful shutdown...`);
+  if (server) {
+    server.close(() => {
+      console.log('HTTP server closed');
+      process.exit(0);
+    });
+  } else {
+    process.exit(0);
+  }
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+server = app.listen(PORT, () => {
   console.log(`🎤 Liafon Voice Service running on port ${PORT}`);
   console.log(`   STT: POST /stt`);
   console.log(`   TTS: POST /tts`);
